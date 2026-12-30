@@ -200,7 +200,7 @@ impl Store {
         let loaded = start.elapsed();
         let (folders, next) = usn::disk_changes(root, self.journal.id, index.next, MAX_DIRS).ok()?;
         let dirty: HashSet<_> = folders.into_iter().map(record).collect();
-        let (tree, changed) = restore(root, record(self.root_id), &index, &dirty, cancel).or_else(|| {
+        let (tree, changed, compact) = restore(root, record(self.root_id), &index, &dirty, cancel, list).or_else(|| {
             log::info!("disk usage cache: incomplete listing, refreshing from disk");
             None
         })?;
@@ -211,7 +211,7 @@ impl Store {
         }
         if next != index.next {
             let delta = self.frame(&tree, index.next, next, Some(&changed), cancel)?;
-            if bytes.len() + delta.len() > LIMIT.min(index.base_len + (index.base_len / 4).max(1 << 20)) {
+            if compact || bytes.len() + delta.len() > LIMIT.min(index.base_len + (index.base_len / 4).max(1 << 20)) {
                 if let Some(data) = self.frame(&tree, 0, next, None, cancel) { self.commit(&data, None, cancel); }
             } else {
                 self.commit(&delta, Some((meta.len(), meta.modified().ok()?)), cancel);
@@ -243,7 +243,8 @@ fn trim(dir: &Path, keep: &Path) {
     }
 }
 
-fn restore(root: &Path, root_id: u64, index: &Index<'_>, dirty: &HashSet<u64>, cancel: &AtomicBool) -> Option<(DiskTree, Vec<u32>)> {
+fn restore(root: &Path, root_id: u64, index: &Index<'_>, dirty: &HashSet<u64>, cancel: &AtomicBool,
+    list: impl Fn(&Path, &mut dyn FnMut(Found)) -> Result<(), u32>) -> Option<(DiskTree, Vec<u32>, bool)> {
     let n = index.entries;
     let mut tree = DiskTree {
         root: root.to_path_buf(), parent: Vec::with_capacity(n), name_off: Vec::with_capacity(n),
@@ -295,12 +296,12 @@ fn restore(root: &Path, root_id: u64, index: &Index<'_>, dirty: &HashSet<u64>, c
                 let alloc = allocated_bytes(&path, &d, None);
                 valid = tree.push_cached(i, record(d.id as u64), &d.name, dir, if dir { 0 } else { d.size }, alloc).is_some();
             });
-            // A normal user cannot list some system folders even when the volume
-            // helper returned their names. Drop the old contents, just as the walk does.
             if !valid { return None; }
             match result {
                 Ok(()) if identity == Some(rec) => {}
                 Err(code) if code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 && first == tree.len() => {
+                    // #7299: the helper may still be able to count these children on a full scan.
+                    if index.dirs.get(&rec).is_some_and(|(_, page)| !page.is_empty()) { return None; }
                     tree.skipped += 1;
                     tree.flags[i as usize] |= UNREADABLE;
                 }
@@ -325,7 +326,10 @@ fn restore(root: &Path, root_id: u64, index: &Index<'_>, dirty: &HashSet<u64>, c
         tree.merge_links(group);
     }
     tree.total_up();
-    Some((tree, changed))
+    // #7299: a folder edited outside the root can come back with only its parent
+    // marked dirty. Drop unreachable stale pages before advancing the journal.
+    let compact = dirty.iter().any(|id| index.dirs.contains_key(id) && !visited.contains(id));
+    Some((tree, changed, compact))
 }
 
 impl DiskTree {
@@ -351,6 +355,25 @@ impl DiskTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_listing_of_a_populated_page_requires_a_full_scan() {
+        let root = super::super::tests::temp_tree("cache-denied");
+        let Some(store) = Store::open(&root, root.clone()) else { fs::remove_dir_all(root).unwrap(); return };
+        let stop = AtomicBool::new(false);
+        let tree = DiskTree::build(&root, &stop, &Progress::default());
+        let data = store.frame(&tree, 0, store.journal.next, None, &stop).unwrap();
+        let index = store.index(&data, &Mutex::new(None), &stop).unwrap();
+        let denied = |name: &str| {
+            let dirty = HashSet::from([record(usn::file_id(&root.join(name)).unwrap())]);
+            restore(&root, record(store.root_id), &index, &dirty, &stop,
+                |_, _| Err(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0))
+        };
+        assert_eq!(denied("empty").unwrap().0.skipped, 1);
+        let result = denied("b");
+        fs::remove_dir_all(root).unwrap();
+        assert!(result.is_none());
+    }
 
     #[test]
     fn persisted_pages_reconcile_changes_and_reject_incomplete_frames() {
@@ -396,13 +419,21 @@ mod tests {
         fs::remove_dir_all(root.join("a/deep")).unwrap();
         check();
         check();
+        // #7299: the edit and the moves fall in three separate journal intervals.
+        let outside = dir.join("outside");
+        fs::rename(root.join("b"), &outside).unwrap();
+        check();
+        fs::write(outside.join("moved.mp4"), [9; 4321]).unwrap();
+        check();
+        fs::rename(outside, root.join("b")).unwrap();
+        check();
         let data = fs::read(&store.path).unwrap();
         let current = make().unwrap();
         let index = current.index(&data, &summary, &stop).unwrap();
-        let (_, unchanged) = restore(&root, record(store.root_id), &index, &HashSet::new(), &stop).unwrap();
+        let (_, unchanged, _) = restore(&root, record(store.root_id), &index, &HashSet::new(), &stop, list).unwrap();
         assert!(unchanged.is_empty());
         let dirty = HashSet::from([record(usn::file_id(&root.join("b")).unwrap())]);
-        let (_, listed) = restore(&root, record(store.root_id), &index, &dirty, &stop).unwrap();
+        let (_, listed, _) = restore(&root, record(store.root_id), &index, &dirty, &stop, list).unwrap();
         assert_eq!(listed.len(), 1);
         stop.store(true, Ordering::Relaxed);
         current.save(&initial, &stop);
