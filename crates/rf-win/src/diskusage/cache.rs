@@ -13,6 +13,8 @@ const MAGIC: &[u8; 8] = b"RFDU0001";
 const LIMIT: usize = 512 << 20;
 const MAX_DIRS: usize = 50_000;
 const MAX_ENTRIES: usize = 12_000_000;
+/// On a page's record: the folder's saved page no longer holds and nothing takes its place.
+const GONE: u64 = 1 << 62;
 
 // NTFS file references include a 16-bit sequence. The helper sends only the record.
 pub(super) fn record(id: u64) -> u64 { id & 0x0000_ffff_ffff_ffff }
@@ -88,7 +90,12 @@ impl Store {
             while !data.is_empty() {
                 let id = number(&mut data)?;
                 let bytes = usize::try_from(number(&mut data)?).ok()?;
-                index.dirs.insert(record(id), (id >> 63 != 0, take(&mut data, bytes)?));
+                let page = take(&mut data, bytes)?;
+                if id & GONE != 0 {
+                    index.dirs.remove(&record(id));
+                } else {
+                    index.dirs.insert(record(id), (id >> 63 != 0, page));
+                }
                 if index.dirs.len() > MAX_ENTRIES { return None; }
             }
         }
@@ -97,7 +104,7 @@ impl Store {
         Some(index)
     }
 
-    fn frame(&self, tree: &DiskTree, previous: i64, next: i64, changed: Option<&[u32]>, cancel: &AtomicBool) -> Option<Vec<u8>> {
+    fn frame(&self, tree: &DiskTree, previous: i64, next: i64, changed: Option<(&[u32], &HashSet<u64>)>, cancel: &AtomicBool) -> Option<Vec<u8>> {
         if tree.len() > MAX_ENTRIES || tree.cancelled() { return None; }
         let mut out = vec![0; 48];
         let mut top = Vec::new();
@@ -143,7 +150,13 @@ impl Store {
             Some(())
         };
         match changed {
-            Some(dirs) => for &id in dirs { page(id)?; },
+            Some((dirs, gone)) => {
+                for &id in dirs { page(id)?; }
+                for &rec in gone {
+                    write_num(&mut out, rec | GONE);
+                    write_num(&mut out, 0);
+                }
+            }
             None => for i in 0..tree.len() as u32 { if tree.is_dir(i) { page(i)?; } },
         }
         if out.len() > LIMIT { return None; }
@@ -200,7 +213,7 @@ impl Store {
         let loaded = start.elapsed();
         let (folders, next) = usn::disk_changes(root, self.journal.id, index.next, MAX_DIRS).ok()?;
         let dirty: HashSet<_> = folders.into_iter().map(record).collect();
-        let (tree, changed, compact) = restore(root, record(self.root_id), &index, &dirty, cancel, list).or_else(|| {
+        let (tree, changed) = restore(root, record(self.root_id), &index, &dirty, cancel, list).or_else(|| {
             log::info!("disk usage cache: incomplete listing, refreshing from disk");
             None
         })?;
@@ -210,8 +223,12 @@ impl Store {
             return None;
         }
         if next != index.next {
-            let delta = self.frame(&tree, index.next, next, Some(&changed), cancel)?;
-            if compact || bytes.len() + delta.len() > LIMIT.min(index.base_len + (index.base_len / 4).max(1 << 20)) {
+            // A folder that changed while it was outside the root (moved away, or in the Recycle Bin) was not listed, and the journal
+            // does not name it again when it comes back: its old page has to go, or the old sizes return with it.
+            let mut gone: HashSet<u64> = dirty.iter().copied().filter(|r| index.dirs.contains_key(r)).collect();
+            for &i in &changed { gone.remove(&tree.records[i as usize]); }
+            let delta = self.frame(&tree, index.next, next, Some((&changed, &gone)), cancel)?;
+            if bytes.len() + delta.len() > LIMIT.min(index.base_len + (index.base_len / 4).max(1 << 20)) {
                 if let Some(data) = self.frame(&tree, 0, next, None, cancel) { self.commit(&data, None, cancel); }
             } else {
                 self.commit(&delta, Some((meta.len(), meta.modified().ok()?)), cancel);
@@ -244,7 +261,7 @@ fn trim(dir: &Path, keep: &Path) {
 }
 
 fn restore(root: &Path, root_id: u64, index: &Index<'_>, dirty: &HashSet<u64>, cancel: &AtomicBool,
-    list: impl Fn(&Path, &mut dyn FnMut(Found)) -> Result<(), u32>) -> Option<(DiskTree, Vec<u32>, bool)> {
+    list: impl Fn(&Path, &mut dyn FnMut(Found)) -> Result<(), u32>) -> Option<(DiskTree, Vec<u32>)> {
     let n = index.entries;
     let mut tree = DiskTree {
         root: root.to_path_buf(), parent: Vec::with_capacity(n), name_off: Vec::with_capacity(n),
@@ -326,10 +343,7 @@ fn restore(root: &Path, root_id: u64, index: &Index<'_>, dirty: &HashSet<u64>, c
         tree.merge_links(group);
     }
     tree.total_up();
-    // #7299: a folder edited outside the root can come back with only its parent
-    // marked dirty. Drop unreachable stale pages before advancing the journal.
-    let compact = dirty.iter().any(|id| index.dirs.contains_key(id) && !visited.contains(id));
-    Some((tree, changed, compact))
+    Some((tree, changed))
 }
 
 impl DiskTree {
@@ -430,11 +444,26 @@ mod tests {
         let data = fs::read(&store.path).unwrap();
         let current = make().unwrap();
         let index = current.index(&data, &summary, &stop).unwrap();
-        let (_, unchanged, _) = restore(&root, record(store.root_id), &index, &HashSet::new(), &stop, list).unwrap();
+        let (_, unchanged) = restore(&root, record(store.root_id), &index, &HashSet::new(), &stop, list).unwrap();
         assert!(unchanged.is_empty());
         let dirty = HashSet::from([record(usn::file_id(&root.join("b")).unwrap())]);
-        let (_, listed, _) = restore(&root, record(store.root_id), &index, &dirty, &stop, list).unwrap();
+        let (_, listed) = restore(&root, record(store.root_id), &index, &dirty, &stop, list).unwrap();
         assert_eq!(listed.len(), 1);
+        // a folder that changes outside the root, and its subfolder, come back with what they hold now
+        let away = dir.join("away");
+        fs::create_dir_all(root.join("b/sub")).unwrap();
+        fs::write(root.join("b/sub/five.bin"), [5; 500]).unwrap();
+        check();
+        fs::rename(root.join("b"), &away).unwrap();
+        check();
+        let before = fs::metadata(&store.path).unwrap().len();
+        fs::write(away.join("more.bin"), [6; 6000]).unwrap();
+        fs::write(away.join("sub/more.bin"), [7; 7000]).unwrap();
+        check();
+        assert!(fs::metadata(&store.path).unwrap().len() < before + 1000, "only what no longer holds is written");
+        fs::rename(&away, root.join("b")).unwrap();
+        check();
+        let data = fs::read(&store.path).unwrap();
         stop.store(true, Ordering::Relaxed);
         current.save(&initial, &stop);
         assert_eq!(data, fs::read(&store.path).unwrap());
