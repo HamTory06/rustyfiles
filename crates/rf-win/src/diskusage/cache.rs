@@ -312,12 +312,13 @@ fn restore(root: &Path, root_id: u64, index: &Index<'_>, dirty: &HashSet<u64>, c
                 let alloc = allocated_bytes(&path, &d, None);
                 valid = tree.push_cached(i, record(d.id as u64), &d.name, dir, if dir { 0 } else { d.size }, alloc).is_some();
             });
-            // A normal user cannot list some system folders even when the volume
-            // helper returned their names. Drop the old contents, just as the walk does.
             if !valid { return None; }
             match result {
                 Ok(()) if identity == Some(rec) => {}
-                Err(code) if code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 && first == tree.len() => {
+                // A folder the full scan could not list either still counts as nothing. Any other one may have been counted through
+                // the volume helper, which reads what this user cannot list: only a full scan finds its size again.
+                Err(code) if code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 && first == tree.len()
+                    && index.dirs.get(&rec).is_some_and(|&(skipped, _)| skipped) => {
                     tree.skipped += 1;
                     tree.flags[i as usize] |= UNREADABLE;
                 }
@@ -439,6 +440,36 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         current.save(&initial, &stop);
         assert_eq!(data, fs::read(&store.path).unwrap());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_counted_folder_that_cannot_be_listed_asks_for_a_full_scan() {
+        let root = super::super::tests::temp_tree("cache-denied");
+        let dir = root.with_file_name(format!("rf-cache-denied-{}", std::process::id()));
+        let Some(store) = Store::open(&root, dir.clone()) else { fs::remove_dir_all(root).unwrap(); return };
+        let stop = AtomicBool::new(false);
+        let summary = Mutex::new(None);
+        let folder = root.join("a");
+        let deny = |args: &[&str]| assert!(std::process::Command::new("icacls").arg(&folder).args(args).output().unwrap().status.success());
+        let refreshed = || {
+            let data = fs::read(&store.path).unwrap();
+            let index = store.index(&data, &summary, &stop).unwrap();
+            let dirty = HashSet::from([record(usn::file_id(&folder).unwrap())]);
+            restore(&root, record(store.root_id), &index, &dirty, &stop).map(|(tree, _)| (tree.size(0), tree.skipped))
+        };
+        let build = || DiskTree::build(&root, &stop, &Progress::default());
+        store.save(&build(), &stop);
+        assert_eq!(refreshed(), Some((6420, 0)));
+        // (Everyone by its SID: Windows translates the name)
+        deny(&["/deny", "*S-1-1-0:(RD)"]);
+        let counted = refreshed();
+        store.save(&build(), &stop);
+        let never_counted = refreshed();
+        deny(&["/remove:d", "*S-1-1-0"]);
+        assert_eq!(counted, None, "its files were counted, so the totals would drop");
+        assert_eq!(never_counted, Some((400, 1)), "the full scan could not list it either");
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
